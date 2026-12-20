@@ -112,7 +112,8 @@ def compute_depth(
 
 def compute_assembly(
         path,
-        groups=None  # TODO
+        groups=None,
+        weighted=False
 ):
     '''
     takes assembly_edgelist
@@ -123,14 +124,22 @@ def compute_assembly(
     previous step. score = sum input scores + 1
     '''
     tree_df = pd.read_csv(path, header=None, names=[
-                          'input', 'output', 'partner'])
+                          'input', 'output', 'partner'], dtype=str, keep_default_na=False)
     tree = nx.from_pandas_edgelist(tree_df, 'input', 'output', 'partner',
                                    create_using=nx.MultiDiGraph)
 
     basals = set(t for t, i in tree.in_degree() if i == 0)
 
-    # basals: nothing has to be built
+    # path_dict contains the score
+    # (all items that must be built to make item with cheapest recipe)
+    # basals: nothing has to be built therefore empty set
     path_dict = {b: frozenset() for b in basals}
+
+    # join size of the recipe each item was built with
+    cost = {}
+
+    # score stored with each path when it is saved, never recomputed
+    best_score = {}
 
     # break each predecessor set into a list of tuples
     # for each in-edge, collect (input, *partners)
@@ -138,35 +147,91 @@ def compute_assembly(
     combo_dict = {}
     for t in techs:
         in_edges = tree.in_edges(t, data=True)
-        # take only the value from data dict
-        in_edges = ((i, o, d['partner']) for i, o, d in in_edges)
+        # take only the partner from data dict
+        in_recipes = ((i, o, d['partner']) for i, o, d in in_edges)
         joins = set()
-        joins.update((i, *p.split('+')) for i, o, p in in_edges)
-        # remove redundant duplicates
+        # unpack into tuple of k tuples where k is # ingredients
+        # same recipe just reordered
+        joins.update((i, *p.split('+')) if p else (i,)
+                     for i, o, p in in_recipes)
+        # merge into one recipe by sorting and deduping
         joins = {tuple(sorted(j)) for j in joins}
+        # map tech to its recipe(s)
         combo_dict[t] = joins
 
-    # everything built to make t from this combo: t itself plus each input's pathway, each item once
+    # t + all paths that lead to it from this recipe
+    # repeated items are counted just once
     def build(t, combo): return frozenset(
         [t]).union(*(path_dict[x] for x in combo))
 
-    changed = True
-    while changed:
-        changed = False
-        for t in techs - basals:
-            # start from t's current score (None if it has none yet)
-            curr_best = path_dict.get(t)
-            for combo in combo_dict[t]:
-                if all(x in path_dict for x in combo):
-                    prelim = build(t, combo)
-                    if curr_best is None or len(prelim) < len(curr_best):
-                        curr_best = prelim
-            # record it if t got its first score or a lower one
-            if curr_best is not None and curr_best != path_dict.get(t):
-                path_dict[t] = curr_best
-                changed = True
+    # ========= FORK: WEIGHTED (JOINS COUNT N-1) ==========
+    if weighted:
+        # joins for one recipe: distinct ingredients - 1, at least 1
+        def join_size(combo): return max(len(set(combo)) - 1, 1)
 
-    idx_df = pd.DataFrame([(t, len(p), *compute_adj_poss(t, tree)) for t, p in path_dict.items()],
+        # score of a path: sum of the join sizes of every item in it
+        def score(p): return sum(cost[x] for x in p)
+
+        changed = True
+        # repeat full passes...
+        while changed:
+            # ...until a pass changes nothing
+            changed = False
+            # every non-starting item (sorted = repeatable)
+            for t in sorted(techs - basals):
+                # its current path, or None if it has none yet
+                curr_best = path_dict.get(t)
+                # its current join size and score, or None
+                curr_cost = cost.get(t)
+                curr_score = best_score.get(t)
+                # each recipe for t
+                for combo in sorted(combo_dict[t]):
+                    # if every ingredient already has a path
+                    if all(x in path_dict for x in combo):
+                        # {t} + all ingredients' paths for recipe
+                        prelim = build(t, combo)
+                        # this recipe's join size + everything else in the path
+                        prelim_score = join_size(combo) + score(prelim - {t})
+                        if curr_best is None or prelim_score < curr_score:
+                            # keep the smallest
+                            curr_best = prelim
+                            curr_cost = join_size(combo)
+                            curr_score = prelim_score
+                # first path found, or a smaller one
+                if curr_best is not None and curr_score != best_score.get(t):
+                    path_dict[t] = curr_best
+                    cost[t] = curr_cost
+                    best_score[t] = curr_score
+                    # so do another pass
+                    changed = True
+
+    # ========= FORK: UNWEIGHTED (JOINS COUNT ONCE) =========
+    else:
+        changed = True
+        # repeat full passes...
+        while changed:
+            # ...until a pass changes nothing
+            changed = False
+            # every non-starting item (sorted = repeatable)
+            for t in sorted(techs - basals):
+                # its current path, or None if it has none yet
+                curr_best = path_dict.get(t)
+                # each recipe for t
+                for combo in sorted(combo_dict[t]):
+                    # if every ingredient already has a path
+                    if all(x in path_dict for x in combo):
+                        # {t} + all ingredients' paths for recipe
+                        prelim = build(t, combo)
+                        if curr_best is None or len(prelim) < len(curr_best):
+                            # keep the smallest
+                            curr_best = prelim
+                if curr_best is not None and curr_best != path_dict.get(t):
+                    # first path found, or a smaller one
+                    path_dict[t] = curr_best
+                    # so do another pass
+                    changed = True
+
+    idx_df = pd.DataFrame([(t, best_score.get(t, 0) if weighted else len(p), *compute_adj_poss(t, tree)) for t, p in path_dict.items()],
                           columns=['Tech', 'Assembly Index', 'AP', 'AP Norm'])
     idx_df['Group'] = idx_df['Tech'].map(groups) if groups else np.nan
 
@@ -175,19 +240,18 @@ def compute_assembly(
         for group in sorted(set(groups.values())):
             scores = idx_df[idx_df['Group'] == group].iloc[:, 1]
             _max = np.max(scores)
-            mean = np.mean(scores)
-            median = np.median(scores)
-            group_data.append((group, _max, mean, median,
+            _sum = np.sum(scores)
+            # members of this group that are in the tree
+            members = [t for t, g in groups.items() if g ==
+                       group and t in path_dict]
+            # merge every member's path: shared items counted once
+            joint_path = frozenset().union(*(path_dict[t] for t in members))
+            # weighted: sum of join sizes; unweighted: number of items
+            joint_assembly = score(joint_path) if weighted else len(joint_path)
+            group_data.append((group, _max, _sum, joint_assembly,
                                scores.to_numpy().tolist()))
         group_idx_df = pd.DataFrame(
-            group_data, columns=['Group Name', 'Max', 'Mean', 'Median', 'All Scores'])
+            group_data, columns=['Group Name', 'Max', 'Sum', 'JA', 'All Scores'])
         return idx_df, group_idx_df, tree
 
     return idx_df, tree
-
-
-def ensemble_assembly(ensemble, tree):
-    '''
-    TODO: this will be for use with the actual museum observations
-    '''
-    pass
